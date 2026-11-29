@@ -10,7 +10,9 @@ import type {
   ApprovalView,
   ChatQuery,
   ChatView,
-  PermissionLevel
+  PermissionLevel,
+  WatchStatus,
+  WatchView
 } from '@shared/types'
 import { PERMISSION_LEVELS } from '@shared/types'
 import { DEFAULT_MCP_PORT } from '@shared/tools'
@@ -48,6 +50,7 @@ CREATE TABLE IF NOT EXISTS chats (
   name TEXT,
   is_group INTEGER NOT NULL DEFAULT 0,
   level TEXT NOT NULL,
+  watch INTEGER NOT NULL DEFAULT 0,
   last_message_at INTEGER,
   PRIMARY KEY (account_id, jid)
 );
@@ -116,6 +119,29 @@ CREATE TABLE IF NOT EXISTS approvals (
   error TEXT
 );
 
+-- Claude waiting for a reply in a chat (watch_chat). The reply is the first message from someone else after
+-- the reference message (after_rowid/after_ts); secret authorizes the local wait command for this one watch.
+CREATE TABLE IF NOT EXISTS watches (
+  id TEXT PRIMARY KEY,
+  account_id TEXT NOT NULL,
+  chat_jid TEXT NOT NULL,
+  chat_name TEXT NOT NULL,
+  reason TEXT NOT NULL,
+  from_filter TEXT,
+  after_message_id TEXT,
+  after_rowid INTEGER NOT NULL,
+  after_ts INTEGER NOT NULL,
+  settle_ms INTEGER NOT NULL,
+  created_at INTEGER NOT NULL,
+  expires_at INTEGER NOT NULL,
+  status TEXT NOT NULL,
+  replied_at INTEGER,
+  reply_ids TEXT NOT NULL DEFAULT '[]',
+  delivered INTEGER NOT NULL DEFAULT 0,
+  secret TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS watches_status ON watches (status, created_at);
+
 CREATE TABLE IF NOT EXISTS activity (
   id INTEGER PRIMARY KEY,
   at INTEGER NOT NULL,
@@ -135,7 +161,8 @@ const DEFAULT_SETTINGS: AppSettings = {
   whisperModel: null,
   whisperLanguage: 'auto',
   whisperAuto: true,
-  whisperAutoSince: 0
+  whisperAutoSince: 0,
+  watchPolicy: 'chosen'
 }
 
 /** Media types Whisper can transcribe. */
@@ -195,6 +222,8 @@ export class Store {
       // Voice-note transcripts live in `text`, so full-text search covers what people said.
       this.db.exec('ALTER TABLE messages ADD COLUMN transcribed INTEGER NOT NULL DEFAULT 0')
     }
+    const chatCols = (this.db.prepare('PRAGMA table_info(chats)').all() as { name: string }[]).map((c) => c.name)
+    if (!chatCols.includes('watch')) this.db.exec('ALTER TABLE chats ADD COLUMN watch INTEGER NOT NULL DEFAULT 0')
   }
 
   private tx<T>(fn: () => T): T {
@@ -334,6 +363,14 @@ export class Store {
         }
         const level = PERMISSION_LEVELS[Math.min(rank(canonical), rank(alias))]
         this.db.prepare('UPDATE chats SET level = ? WHERE account_id = ? AND jid = ?').run(level, accountId, canonical)
+        // Same for "Esperar resposta": the merged chat keeps it only if both forms had it.
+        this.db
+          .prepare(
+            `UPDATE chats SET watch = MIN(watch, COALESCE((SELECT watch FROM chats WHERE account_id = ? AND jid = ?), 0))
+             WHERE account_id = ? AND jid = ?`
+          )
+          .run(accountId, alias, accountId, canonical)
+        this.db.prepare('UPDATE watches SET chat_jid = ? WHERE account_id = ? AND chat_jid = ?').run(canonical, accountId, alias)
         this.db
           .prepare('UPDATE OR IGNORE messages SET chat_jid = ? WHERE account_id = ? AND chat_jid = ?')
           .run(canonical, accountId, alias)
@@ -425,6 +462,14 @@ export class Store {
     const stmt = this.db.prepare('UPDATE chats SET level = ? WHERE account_id = ? AND jid = ?')
     this.tx(() => {
       for (const jid of jids) stmt.run(level, accountId, this.resolveJid(accountId, jid))
+    })
+  }
+
+  /** Mark or unmark chats for "Esperar resposta" (the 'chosen' watch policy). */
+  setChatWatch(accountId: string, jids: string[], watch: boolean): void {
+    const stmt = this.db.prepare('UPDATE chats SET watch = ? WHERE account_id = ? AND jid = ?')
+    this.tx(() => {
+      for (const jid of jids) stmt.run(watch ? 1 : 0, accountId, this.resolveJid(accountId, jid))
     })
   }
 
@@ -662,6 +707,108 @@ export class Store {
     }))
   }
 
+  // ---------- watches (Claude waiting for a reply) ----------
+
+  /** The message's place in arrival order and its time, or undefined if it is not in this chat. */
+  messageRef(accountId: string, chatJid: string, id: string): { rowid: number; ts: number } | undefined {
+    const r = this.db
+      .prepare('SELECT rowid, ts FROM messages WHERE account_id = ? AND chat_jid = ? AND id = ?')
+      .get(accountId, chatJid, id) as Row | undefined
+    return r ? { rowid: r.rowid as number, ts: r.ts as number } : undefined
+  }
+
+  /** My latest message in the chat (what Claude usually just sent). */
+  lastFromMe(accountId: string, chatJid: string): { id: string; rowid: number; ts: number } | undefined {
+    const r = this.db
+      .prepare('SELECT id, rowid, ts FROM messages WHERE account_id = ? AND chat_jid = ? AND from_me = 1 ORDER BY ts DESC, rowid DESC LIMIT 1')
+      .get(accountId, chatJid) as Row | undefined
+    return r ? { id: r.id as string, rowid: r.rowid as number, ts: r.ts as number } : undefined
+  }
+
+  maxMessageRowid(): number {
+    return ((this.db.prepare('SELECT MAX(rowid) AS m FROM messages').get() as Row).m as number) ?? 0
+  }
+
+  /**
+   * Messages from other people stored after `afterRowid` (arrival order) and not older than `minTs`
+   * (so a late history sync of old messages never counts as a reply).
+   */
+  incomingAfter(accountId: string, chatJid: string, afterRowid: number, minTs: number, limit = 100): StoredMessage[] {
+    return this.db
+      .prepare(
+        `SELECT ${MESSAGE_COLUMNS} FROM messages
+         WHERE account_id = ? AND chat_jid = ? AND from_me = 0 AND rowid > ? AND ts >= ? AND COALESCE(type, '') != 'revoked'
+         ORDER BY ts, rowid LIMIT ?`
+      )
+      .all(accountId, chatJid, afterRowid, minTs, limit) as unknown as StoredMessage[]
+  }
+
+  getMessagesByIds(accountId: string, chatJid: string, ids: string[]): StoredMessage[] {
+    if (!ids.length) return []
+    const rows = this.db
+      .prepare(
+        `SELECT ${MESSAGE_COLUMNS} FROM messages WHERE account_id = ? AND chat_jid = ? AND id IN (${ids.map(() => '?').join(',')})
+         ORDER BY ts, rowid`
+      )
+      .all(accountId, chatJid, ...ids) as unknown as StoredMessage[]
+    return rows
+  }
+
+  insertWatch(w: WatchView & { afterRowid: number; secret: string }): void {
+    this.db
+      .prepare(
+        `INSERT INTO watches (id, account_id, chat_jid, chat_name, reason, from_filter, after_message_id, after_rowid, after_ts,
+           settle_ms, created_at, expires_at, status, reply_ids, delivered, secret)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, '[]', 0, ?)`
+      )
+      .run(
+        w.id,
+        w.accountId,
+        w.chatJid,
+        w.chatName,
+        w.reason,
+        w.from ?? null,
+        w.afterMessageId ?? null,
+        w.afterRowid,
+        w.afterTs,
+        w.settleMs,
+        w.createdAt,
+        w.expiresAt,
+        w.status,
+        w.secret
+      )
+  }
+
+  updateWatch(id: string, patch: { status?: WatchStatus; repliedAt?: number; replyIds?: string[]; delivered?: boolean }): void {
+    this.db
+      .prepare(
+        `UPDATE watches SET status = COALESCE(?, status), replied_at = COALESCE(?, replied_at),
+           reply_ids = COALESCE(?, reply_ids), delivered = COALESCE(?, delivered) WHERE id = ?`
+      )
+      .run(
+        patch.status ?? null,
+        patch.repliedAt ?? null,
+        patch.replyIds ? JSON.stringify(patch.replyIds) : null,
+        patch.delivered === undefined ? null : patch.delivered ? 1 : 0,
+        id
+      )
+  }
+
+  getWatch(id: string): (WatchView & { afterRowid: number; secret: string }) | undefined {
+    const r = this.db.prepare('SELECT * FROM watches WHERE id = ?').get(id) as Row | undefined
+    return r ? toWatch(r) : undefined
+  }
+
+  listWatches(opts: { status?: WatchStatus; limit?: number } = {}): (WatchView & { afterRowid: number; secret: string })[] {
+    const rows = this.db
+      .prepare(
+        `SELECT * FROM watches ${opts.status ? 'WHERE status = ?' : ''}
+         ORDER BY (status = 'waiting') DESC, created_at DESC LIMIT ?`
+      )
+      .all(...(opts.status ? [opts.status] : []), opts.limit ?? 100) as Row[]
+    return rows.map(toWatch)
+  }
+
   // ---------- activity (audit log of what Claude did) ----------
 
   logActivity(a: { tool: string; accountId?: string; chatJid?: string; summary: string }): void {
@@ -701,7 +848,7 @@ const DISPLAY_NAME = `COALESCE(
   c.jid)`
 
 const CHAT_SELECT = `
-  SELECT c.account_id, c.jid, c.is_group, c.level, c.last_message_at,
+  SELECT c.account_id, c.jid, c.is_group, c.level, c.watch, c.last_message_at,
          ${DISPLAY_NAME} AS display_name
   FROM chats c
   LEFT JOIN contacts ct ON ct.account_id = c.account_id AND ct.jid = c.jid`
@@ -713,6 +860,29 @@ function toChatView(r: Row): ChatView {
     name: r.display_name as string,
     isGroup: !!r.is_group,
     level: r.level as PermissionLevel,
+    watch: !!r.watch,
     lastMessageAt: (r.last_message_at as number) ?? undefined
+  }
+}
+
+function toWatch(r: Row): WatchView & { afterRowid: number; secret: string } {
+  return {
+    id: r.id as string,
+    accountId: r.account_id as string,
+    chatJid: r.chat_jid as string,
+    chatName: r.chat_name as string,
+    reason: r.reason as string,
+    from: (r.from_filter as string) ?? undefined,
+    afterMessageId: (r.after_message_id as string) ?? undefined,
+    afterRowid: r.after_rowid as number,
+    afterTs: r.after_ts as number,
+    settleMs: r.settle_ms as number,
+    createdAt: r.created_at as number,
+    expiresAt: r.expires_at as number,
+    status: r.status as WatchStatus,
+    repliedAt: (r.replied_at as number) ?? undefined,
+    replyIds: JSON.parse((r.reply_ids as string) || '[]'),
+    delivered: !!r.delivered,
+    secret: r.secret as string
   }
 }

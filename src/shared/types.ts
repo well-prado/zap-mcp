@@ -30,7 +30,49 @@ export interface ChatView {
   name: string
   isGroup: boolean
   level: PermissionLevel
+  /** Marked for "Esperar resposta" (used when the watch policy is 'chosen'). */
+  watch: boolean
   lastMessageAt?: number
+}
+
+/**
+ * Where Claude may wait for a reply (watch_chat):
+ *  - off:    nowhere
+ *  - chosen: only in chats you marked, among the ones Claude can see
+ *  - all:    in every chat Claude can see
+ */
+export type WatchPolicy = 'off' | 'chosen' | 'all'
+export const WATCH_POLICIES: WatchPolicy[] = ['off', 'chosen', 'all']
+
+/**
+ * waiting:   nobody answered yet
+ * replied:   the other person answered (the messages are in replyIds)
+ * expired:   nobody answered before expiresAt
+ * cancelled: Claude or you stopped waiting
+ * revoked:   the chat lost the permission (blocked, unmarked, or waiting turned off)
+ */
+export type WatchStatus = 'waiting' | 'replied' | 'expired' | 'cancelled' | 'revoked'
+
+export interface WatchView {
+  id: string
+  accountId: string
+  chatJid: string
+  chatName: string
+  /** What Claude is waiting for, in its own words. Shown in the app and in the notification. */
+  reason: string
+  /** In a group, only a reply from this person counts (name, phone or jid). */
+  from?: string
+  /** Messages after this one (or after this moment) count as the reply. */
+  afterMessageId?: string
+  afterTs: number
+  settleMs: number
+  createdAt: number
+  expiresAt: number
+  status: WatchStatus
+  repliedAt?: number
+  replyIds: string[]
+  /** Claude already got the reply (wait_for_reply or the wait command). */
+  delivered: boolean
 }
 
 export type ApprovalStatus = 'pending' | 'approved' | 'rejected' | 'sent' | 'failed' | 'expired'
@@ -102,6 +144,8 @@ export interface AppSettings {
   whisperAuto: boolean
   /** Auto-transcription only covers messages from this moment on (older ones: backfill button or on demand). */
   whisperAutoSince: number
+  /** Where Claude may wait for replies. */
+  watchPolicy: WatchPolicy
 }
 
 export interface McpInfo {
@@ -119,6 +163,8 @@ export interface AppState {
   settings: AppSettings
   mcp: McpInfo
   pendingApprovals: number
+  /** Watches still waiting for a reply. */
+  waitingWatches: number
   whisper: WhisperStatus
   /** process.platform of the computer running the app. */
   platform: string
@@ -138,6 +184,9 @@ export interface ZapApi {
   reconnectAccount(id: string): Promise<void>
   listChats(q: ChatQuery): Promise<ChatView[]>
   setChatLevel(accountId: string, jids: string[], level: PermissionLevel): Promise<void>
+  setChatWatch(accountId: string, jids: string[], watch: boolean): Promise<void>
+  listWatches(): Promise<WatchView[]>
+  cancelWatch(id: string): Promise<void>
   setSettings(patch: Partial<AppSettings>): Promise<AppSettings>
   listApprovals(): Promise<ApprovalView[]>
   decideApproval(id: string, approve: boolean, editedText?: string): Promise<void>

@@ -58,6 +58,22 @@
     {
       "name": "send_file",
       "description": "Send a file (always requires your approval)."
+    },
+    {
+      "name": "watch_chat",
+      "description": "Wait for a reply in a chat where you allowed it."
+    },
+    {
+      "name": "wait_for_reply",
+      "description": "Get the reply Claude is waiting for, or wait a little for it."
+    },
+    {
+      "name": "list_watches",
+      "description": "List the replies Claude is waiting for."
+    },
+    {
+      "name": "cancel_watch",
+      "description": "Stop waiting for a reply."
     }
   ],
   "compatibility": {

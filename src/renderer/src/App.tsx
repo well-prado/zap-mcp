@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useMemo, useState } from 'react'
+import * as Select from '@radix-ui/react-select'
 import type {
   ActivityView,
   AppState,
@@ -7,6 +8,9 @@ import type {
   ChatView,
   NewChatPolicy,
   PermissionLevel,
+  WatchPolicy,
+  WatchStatus,
+  WatchView,
   WhisperLanguage,
   WhisperModelId,
   ZapApi
@@ -19,7 +23,7 @@ declare global {
 }
 const zap = window.zap
 
-type Tab = 'accounts' | 'chats' | 'approvals' | 'activity' | 'whisper' | 'claude'
+type Tab = 'accounts' | 'chats' | 'approvals' | 'watches' | 'activity' | 'whisper' | 'claude'
 
 const LEVELS: { value: PermissionLevel; label: string; hint: string }[] = [
   { value: 'blocked', label: 'Bloqueado', hint: 'O Claude nem sabe que este chat existe' },
@@ -27,6 +31,20 @@ const LEVELS: { value: PermissionLevel; label: string; hint: string }[] = [
   { value: 'draft', label: 'Ler + propor', hint: 'Mensagens do Claude esperam sua aprovação' },
   { value: 'send', label: 'Ler + enviar', hint: 'Texto sai direto, sem aprovação (arquivos sempre pedem)' }
 ]
+
+const WATCH_POLICIES: { value: WatchPolicy; label: string }[] = [
+  { value: 'off', label: 'Desligado' },
+  { value: 'chosen', label: 'Só nos chats marcados' },
+  { value: 'all', label: 'Em todos os chats liberados' }
+]
+
+const WATCH_STATUS: Record<WatchStatus, { label: string; tone: string }> = {
+  waiting: { label: 'Esperando', tone: 'warn' },
+  replied: { label: 'Responderam', tone: 'ok' },
+  expired: { label: 'Expirou', tone: 'muted' },
+  cancelled: { label: 'Cancelada', tone: 'muted' },
+  revoked: { label: 'Sem permissão', tone: 'bad' }
+}
 
 const STATUS: Record<string, { label: string; tone: string }> = {
   starting: { label: 'Iniciando', tone: 'muted' },
@@ -61,6 +79,7 @@ export function App() {
     { id: 'accounts', label: 'Contas' },
     { id: 'chats', label: 'Chats e permissões' },
     { id: 'approvals', label: 'Aprovações', badge: state.pendingApprovals },
+    { id: 'watches', label: 'Esperando resposta', badge: state.waitingWatches },
     { id: 'activity', label: 'Atividade do Claude' },
     { id: 'whisper', label: 'Transcrição de áudio' },
     { id: 'claude', label: 'Conectar ao Claude' }
@@ -87,6 +106,7 @@ export function App() {
         {tab === 'accounts' && <Accounts state={state} />}
         {tab === 'chats' && <Chats state={state} />}
         {tab === 'approvals' && <Approvals />}
+        {tab === 'watches' && <Watches state={state} />}
         {tab === 'activity' && <Activity />}
         {tab === 'whisper' && <Whisper state={state} />}
         {tab === 'claude' && <Claude state={state} />}
@@ -204,6 +224,60 @@ function LevelPicker({ value, onChange }: { value: PermissionLevel; onChange: (l
   )
 }
 
+/** A select with shadcn/Radix behavior (keyboard, typeahead, focus, click outside) and the app's look. */
+function Picker<T extends string>({
+  value,
+  options,
+  onChange,
+  label
+}: {
+  value: T
+  options: { value: T; label: string }[]
+  onChange: (v: T) => void
+  label: string
+}) {
+  return (
+    <Select.Root value={value} onValueChange={(v) => onChange(v as T)}>
+      <Select.Trigger className="picker" aria-label={label}>
+        <Select.Value />
+        <Select.Icon className="picker-icon" aria-hidden>
+          <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.5" strokeLinecap="round" strokeLinejoin="round">
+            <path d="m6 9 6 6 6-6" />
+          </svg>
+        </Select.Icon>
+      </Select.Trigger>
+      <Select.Portal>
+        <Select.Content className="picker-content" position="popper" sideOffset={4} align="end">
+          <Select.Viewport className="picker-viewport">
+            {options.map((o) => (
+              <Select.Item key={o.value} value={o.value} className="picker-item">
+                <Select.ItemText>{o.label}</Select.ItemText>
+                <Select.ItemIndicator className="picker-check">✓</Select.ItemIndicator>
+              </Select.Item>
+            ))}
+          </Select.Viewport>
+        </Select.Content>
+      </Select.Portal>
+    </Select.Root>
+  )
+}
+
+function WatchToggle({ on, onChange }: { on: boolean; onChange: (on: boolean) => void }) {
+  return (
+    <button
+      className={`watch-toggle ${on ? 'on' : ''}`}
+      aria-pressed={on}
+      title={on ? 'O Claude pode esperar resposta neste chat' : 'Deixar o Claude esperar resposta neste chat'}
+      onClick={() => onChange(!on)}
+    >
+      <span className="mark" aria-hidden>
+        {on ? '✓' : ''}
+      </span>
+      Esperar resposta
+    </button>
+  )
+}
+
 function Chats({ state }: { state: AppState }) {
   const accounts = state.accounts
   const [accountId, setAccountId] = useState(accounts[0]?.id ?? '')
@@ -228,6 +302,12 @@ function Chats({ state }: { state: AppState }) {
     await zap.setChatLevel(accountId, jids, level)
     load()
   }
+  const setWatch = async (jids: string[], on: boolean) => {
+    await zap.setChatWatch(accountId, jids, on)
+    load()
+  }
+  const watchPolicy = state.settings.watchPolicy
+  const marked = chats.filter((c) => c.watch && c.level !== 'blocked').length
 
   if (!accounts.length) return <Empty text="Conecte uma conta primeiro, na aba Contas." />
 
@@ -254,6 +334,23 @@ function Chats({ state }: { state: AppState }) {
           <option value="read">Ler</option>
           <option value="draft">Ler + propor</option>
         </select>
+      </div>
+
+      <div className="policy card">
+        <div>
+          <div className="title">Esperar resposta</div>
+          <div className="sub">
+            Depois de mandar uma pergunta, o Claude pode esperar a pessoa responder e continuar sozinho quando a resposta
+            chegar. Vale só para chats que o Claude já pode ler.
+            {watchPolicy === 'chosen' && ` ${marked} ${marked === 1 ? 'chat marcado' : 'chats marcados'} nesta conta.`}
+          </div>
+        </div>
+        <Picker
+          label="Esperar resposta"
+          value={watchPolicy}
+          options={WATCH_POLICIES}
+          onChange={(v) => void zap.setSettings({ watchPolicy: v })}
+        />
       </div>
 
       <div className="toolbar">
@@ -293,6 +390,18 @@ function Chats({ state }: { state: AppState }) {
           </button>
         ))}
       </div>
+      {watchPolicy === 'chosen' && (
+        <div className="bulk">
+          <span className="grow" />
+          <span>Esperar resposta nos {chats.length} listados:</span>
+          <button className="link" onClick={() => void setWatch(chats.map((c) => c.jid), true)}>
+            Marcar
+          </button>
+          <button className="link" onClick={() => void setWatch(chats.map((c) => c.jid), false)}>
+            Desmarcar
+          </button>
+        </div>
+      )}
 
       <div className="list">
         {visible.map((c) => (
@@ -304,6 +413,9 @@ function Chats({ state }: { state: AppState }) {
                 {c.isGroup ? 'Grupo' : 'Privado'} · última mensagem {fmtDate(c.lastMessageAt)}
               </div>
             </div>
+            {watchPolicy === 'chosen' && c.level !== 'blocked' && (
+              <WatchToggle on={c.watch} onChange={(on) => void setWatch([c.jid], on)} />
+            )}
             <LevelPicker value={c.level} onChange={(l) => void setLevel([c.jid], l)} />
           </div>
         ))}
@@ -381,6 +493,83 @@ function Approvals() {
                       ] ?? a.status}
                     </span>
                     {a.error && <div className="error small">{a.error}</div>}
+                  </td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        </>
+      )}
+    </section>
+  )
+}
+
+// ---------------------------------------------------------------------------
+
+function Watches({ state }: { state: AppState }) {
+  const [items, setItems] = useState<WatchView[]>([])
+  const load = useCallback(() => void zap.listWatches().then(setItems), [])
+  useEffect(() => {
+    load()
+    return zap.onStateChanged(load)
+  }, [load])
+
+  const waiting = items.filter((w) => w.status === 'waiting')
+  const history = items.filter((w) => w.status !== 'waiting')
+  const policy = WATCH_POLICIES.find((p) => p.value === state.settings.watchPolicy)?.label
+
+  const cancel = async (w: WatchView) => {
+    await zap.cancelWatch(w.id)
+    load()
+  }
+
+  return (
+    <section>
+      <header>
+        <h1>Esperando resposta</h1>
+        <p>
+          Conversas em que o Claude mandou algo e está esperando a pessoa responder. Quando a resposta chega, o app avisa
+          você e o Claude continua a tarefa. Permissão atual: <b>{policy}</b> (muda em Chats e permissões).
+        </p>
+      </header>
+      {!waiting.length && <Empty text="O Claude não está esperando resposta em nenhum chat." />}
+      <div className="cards">
+        {waiting.map((w) => (
+          <div className="card watch" key={w.id}>
+            <div className="row">
+              <div className="title">{w.chatName}</div>
+              <span className="pill warn">Esperando</span>
+            </div>
+            <div className="reason">{w.reason}</div>
+            <div className="sub">
+              Desde {fmtDate(w.createdAt)} · expira {fmtDate(w.expiresAt)}
+              {w.from && ` · só vale resposta de ${w.from}`}
+            </div>
+            <div className="actions">
+              <button className="danger" onClick={() => void cancel(w)}>
+                Parar de esperar
+              </button>
+            </div>
+          </div>
+        ))}
+      </div>
+      {!!history.length && (
+        <>
+          <h2>Histórico</h2>
+          <table>
+            <tbody>
+              {history.map((w) => (
+                <tr key={w.id}>
+                  <td className="nowrap">{fmtDate(w.createdAt)}</td>
+                  <td>{w.chatName}</td>
+                  <td className="clip">{w.reason}</td>
+                  <td className="nowrap">
+                    <span className={`pill ${WATCH_STATUS[w.status].tone}`}>{WATCH_STATUS[w.status].label}</span>
+                    {w.status === 'replied' && (
+                      <div className="sub">
+                        {fmtDate(w.repliedAt)} · {w.delivered ? 'o Claude leu' : 'o Claude ainda não leu'}
+                      </div>
+                    )}
                   </td>
                 </tr>
               ))}

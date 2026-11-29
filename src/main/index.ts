@@ -7,12 +7,13 @@ import { randomBytes } from 'node:crypto'
 import { existsSync, mkdirSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import pino from 'pino'
-import type { AppSettings, AppState, ApprovalView, ChatQuery, PermissionLevel, WhisperModelId } from '@shared/types'
+import type { AppSettings, AppState, ApprovalView, ChatQuery, PermissionLevel, WatchView, WhisperModelId } from '@shared/types'
 import { APP_DIR_NAME, CONNECTION_FILE } from '@shared/tools'
 import { Approvals } from './approvals'
 import { Store } from './db'
 import { McpHttpServer } from './mcp'
 import { Transcriber } from './transcription'
+import { Watches } from './watches'
 import { AccountManager } from './whatsapp'
 
 // Fixed data dir so the stdio bridge can find the connection file. ZAP_DATA_DIR is for development/tests.
@@ -34,6 +35,7 @@ const HIDDEN_ARG = '--hidden'
 let store: Store
 let accounts: AccountManager
 let approvals: Approvals
+let watches: Watches
 let transcriber: Transcriber
 let mcp: McpHttpServer
 let token: string
@@ -53,6 +55,7 @@ function state(): AppState {
     accounts: accounts.list().map((a) => a.view()),
     settings,
     pendingApprovals: approvals.pendingCount(),
+    waitingWatches: watches.waitingCount(),
     whisper: transcriber.status(),
     platform: process.platform,
     mcp: {
@@ -170,6 +173,14 @@ function rebuildTray(): void {
       enabled: pending > 0,
       click: () => showWindow('approvals')
     },
+    ...(s.waitingWatches
+      ? [
+          {
+            label: `Claude esperando resposta em ${s.waitingWatches} ${s.waitingWatches === 1 ? 'chat' : 'chats'}…`,
+            click: () => showWindow('watches')
+          }
+        ]
+      : []),
     { label: 'Abrir painel…', accelerator: 'CommandOrControl+,', click: () => showWindow() },
     { label: whisperMenuLabel(s.whisper), click: () => showWindow('whisper') },
     {
@@ -178,6 +189,7 @@ function rebuildTray(): void {
       checked: s.settings.paused,
       click: (item) => {
         store.setSettings({ paused: item.checked })
+        if (item.checked) watches.interrupt()
         changed()
       }
     },
@@ -223,6 +235,16 @@ function notifyApproval(a: ApprovalView): void {
   n.show()
 }
 
+function notifyReply(w: WatchView): void {
+  if (!Notification.isSupported()) return
+  const n = new Notification({
+    title: `Responderam em "${w.chatName}"`,
+    body: `O Claude estava esperando: ${w.reason}`.slice(0, 240)
+  })
+  n.on('click', () => showWindow('watches'))
+  n.show()
+}
+
 // ---------- IPC ----------
 
 function registerIpc(): void {
@@ -233,7 +255,18 @@ function registerIpc(): void {
   ipcMain.handle('zap:listChats', (_e, q: ChatQuery) => store.listChats(q))
   ipcMain.handle('zap:setChatLevel', (_e, accountId: string, jids: string[], level: PermissionLevel) => {
     store.setChatLevel(accountId, jids, level)
+    watches.check() // a chat that lost its permission stops being watched
     changed()
+  })
+  ipcMain.handle('zap:setChatWatch', (_e, accountId: string, jids: string[], on: boolean) => {
+    store.setChatWatch(accountId, jids, on)
+    watches.check()
+    changed()
+  })
+  ipcMain.handle('zap:listWatches', () => watches.list({ limit: 100 }))
+  ipcMain.handle('zap:cancelWatch', (_e, id: string) => {
+    watches.cancel(id)
+    store.logActivity({ tool: 'app', summary: 'Você cancelou uma espera de resposta' })
   })
   ipcMain.handle('zap:setSettings', async (_e, patch: Partial<AppSettings>) => {
     const before = store.getSettings()
@@ -243,6 +276,8 @@ function registerIpc(): void {
     }
     if (patch.mcpPort !== undefined && patch.mcpPort !== before.mcpPort) await startMcp()
     if (patch.whisperAuto) transcriber.kick()
+    if (patch.watchPolicy !== undefined) watches.check()
+    if (patch.paused) watches.interrupt() // a held wait command answers "paused" right away
     changed()
     return after
   })
@@ -296,20 +331,25 @@ app.whenReady().then(async () => {
 
   accounts = new AccountManager(store, join(dataDir, 'media'), logger)
   approvals = new Approvals(store)
+  watches = new Watches(store)
   transcriber = new Transcriber(dataDir, store, accounts)
-  mcp = new McpHttpServer({ store, accounts, approvals, transcriber, version: app.getVersion() })
+  mcp = new McpHttpServer({ store, accounts, approvals, transcriber, watches, version: app.getVersion() })
 
   accounts.on('changed', changed)
   accounts.on('data', () => {
     changed()
     transcriber.kick()
+    watches.check()
   })
+  watches.on('changed', changed)
+  watches.on('replied', (w: WatchView) => notifyReply(w))
   transcriber.on('changed', changed)
   approvals.on('changed', changed)
   approvals.on('requested', (a: ApprovalView) => notifyApproval(a))
 
   registerIpc()
   createTray()
+  watches.start()
   await startMcp()
   changed()
 
@@ -323,5 +363,6 @@ app.whenReady().then(async () => {
 app.on('will-quit', (e) => {
   if (!accounts) return
   e.preventDefault()
+  watches?.stop()
   void Promise.allSettled([accounts.stopAll(), mcp.stop()]).finally(() => app.exit(0))
 })

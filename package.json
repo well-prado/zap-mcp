@@ -31,12 +31,14 @@
     "build:shim": "esbuild src/shim/index.ts --bundle --platform=node --format=esm --target=node20 --outfile=mcpb/server/index.mjs --banner:js=\"import{createRequire as __cr}from'node:module';const require=__cr(import.meta.url);\"",
     "start": "electron-vite preview",
     "typecheck": "tsc --noEmit -p tsconfig.json",
+    "test": "esbuild test/*.test.ts --bundle --platform=node --format=esm --target=node22 --packages=external --outdir=out/test --out-extension:.js=.mjs --log-level=warning && node --test --test-concurrency=1 --test-timeout=20000 'out/test/*.test.mjs'",
     "pack:mac": "npm run build && electron-builder --mac --dir",
     "dist:mac": "npm run build && npm run pack:mcpb && electron-builder --mac",
     "pack:mcpb": "npm run build:shim && mcpb pack mcpb zap-mcp.mcpb"
   },
   "dependencies": {
     "@modelcontextprotocol/sdk": "1.32.2",
+    "@radix-ui/react-select": "2.4.1",
     "baileys": "7.0.0-rc14",
     "ogg-opus-decoder": "1.7.5",
     "pino": "10.4.0",
