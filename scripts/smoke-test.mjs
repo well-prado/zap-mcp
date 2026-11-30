@@ -40,7 +40,7 @@ await client.connect(
   new StreamableHTTPClientTransport(new URL(conn.url), { requestInit: { headers: { Authorization: `Bearer ${conn.token}` } } })
 )
 const tools = (await client.listTools()).tools.map((t) => t.name)
-if (tools.length !== 7) fail(`expected 7 tools, got: ${tools.join(', ')}`)
+if (tools.length !== 11) fail(`expected 11 tools, got: ${tools.join(', ')}`)
 const accounts = await client.callTool({ name: 'list_accounts', arguments: {} })
 if (accounts.isError || accounts.content[0].text.trim() !== '[]') fail(`list_accounts on a fresh install: ${accounts.content[0].text}`)
 

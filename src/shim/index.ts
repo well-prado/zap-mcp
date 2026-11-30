@@ -15,7 +15,7 @@ import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js'
 import type { CallToolResult } from '@modelcontextprotocol/sdk/types.js'
 import { APP_DIR_NAME, CONNECTION_FILE, SERVER_INSTRUCTIONS, TOOLS, type ToolName } from '../shared/tools'
 
-const VERSION = '0.2.1'
+const VERSION = '0.3.0'
 
 /** Same folder as Electron's app.getPath('appData') on each OS. */
 function appDataDir(): string {
@@ -83,7 +83,9 @@ async function forward(name: ToolName, args: unknown): Promise<CallToolResult> {
       continue
     }
     try {
-      return (await c.callTool({ name, arguments: args as Record<string, unknown> })) as CallToolResult
+      // wait_for_reply may hold the call for up to 10 minutes; the SDK's default request timeout is 60 s.
+      const options = name === 'wait_for_reply' ? { timeout: 11 * 60_000 } : undefined
+      return (await c.callTool({ name, arguments: args as Record<string, unknown> }, undefined, options)) as CallToolResult
     } catch (err) {
       client = undefined
       clientKey = undefined

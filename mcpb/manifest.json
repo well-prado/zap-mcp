@@ -2,7 +2,7 @@
   "manifest_version": "0.3",
   "name": "zap-mcp",
   "display_name": "Zap MCP (WhatsApp)",
-  "version": "0.2.1",
+  "version": "0.3.0",
   "description": "Read and reply to the WhatsApp chats you allowed in the Zap MCP app.",
   "long_description": "Bridge to the Zap MCP app (menu bar on macOS, system tray on Windows). The app links your WhatsApp accounts and decides which chats Claude can see and whether it may send; this extension only forwards Claude's requests to it. The tools work only while the app is running on this computer.",
   "author": {
@@ -58,6 +58,22 @@
     {
       "name": "send_file",
       "description": "Send a file (always requires your approval)."
+    },
+    {
+      "name": "watch_chat",
+      "description": "Wait for a reply in a chat where you allowed it."
+    },
+    {
+      "name": "wait_for_reply",
+      "description": "Get the reply Claude is waiting for, or wait a little for it."
+    },
+    {
+      "name": "list_watches",
+      "description": "List the replies Claude is waiting for."
+    },
+    {
+      "name": "cancel_watch",
+      "description": "Stop waiting for a reply."
     }
   ],
   "compatibility": {

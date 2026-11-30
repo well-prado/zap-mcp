@@ -84,6 +84,24 @@ The app, not Claude, decides what Claude can see. A blocked chat looks exactly l
 | **Read + propose** | everything above | waits for your approval (you can edit the text) |
 | **Read + send** | everything above | text goes out directly; **files still need approval** |
 
+### Waiting for a reply
+
+Claude can send a question on WhatsApp and wait for the answer, then carry on with your task when it arrives. For example: *"ask Rodrigo whether he can set up the account, and when he answers, update the plan"*.
+
+- **You choose where.** In **Chats e permissões › Esperar resposta**, pick one of:
+  - **Desligado**;
+  - **Só nos chats marcados** (the default, with no chat marked), then tick "Esperar resposta" on the chats you want;
+  - **Em todos os chats liberados**.
+
+  Blocked chats are never watched. Taking the permission away ends any wait in that chat.
+- **How Claude waits:**
+  - **In Claude Code**, `watch_chat` hands Claude a local command to run in the background. It ends when the person replies, and that wakes Claude up.
+  - **In Claude Desktop**, Claude waits with `wait_for_reply`, and the app shows you a notification when the reply arrives.
+- **You see every wait** in the **Esperando resposta** tab, with what Claude is waiting for and when it expires, and you can stop it.
+- **A reply is still someone else's message.** Claude uses it for the task you gave it. If the reply asks for something new, Claude tells you instead of doing it.
+
+Details and test scenarios: [docs/esperar-resposta.md](docs/esperar-resposta.md).
+
 ### Voice-note transcription (optional)
 
 <img src="docs/transcription.png" alt="Audio transcription settings" width="560" align="right" />
@@ -176,6 +194,10 @@ claude mcp add --transport http --scope user zap-mcp http://127.0.0.1:47821/mcp 
 | `get_media` | Downloads a message's image, video, audio, document or sticker. Voice notes come back as a transcript when Whisper is on |
 | `send_message` | Sends text, directly or through approval depending on the chat level. Supports quoted replies |
 | `send_file` | Sends a local file to a chat. Always requires approval |
+| `watch_chat` | Starts waiting for a reply in a chat where you allowed it. Returns a background command that ends when the person answers |
+| `wait_for_reply` | Gets the reply of a watch, or waits up to a timeout for it |
+| `list_watches` | Lists waits in progress and recent ones |
+| `cancel_watch` | Stops waiting |
 
 ## Security & privacy
 
@@ -226,6 +248,7 @@ No. Over MCP, Claude acts only when you ask it to in a conversation. An auto-rep
 ```bash
 npm run dev          # Electron + Vite with hot reload
 npm run typecheck    # tsc (strict)
+npm test             # watch engine and MCP tools against a real SQLite file and HTTP server
 npm run build        # main, preload, renderer + stdio bridge
 npm run pack:mcpb    # Claude Desktop extension → zap-mcp.mcpb
 npm run dist:mac     # .dmg / .zip in dist/ (Windows/Linux: npx electron-builder --win / --linux)
@@ -240,6 +263,7 @@ node scripts/mcp-call.mjs list_chats '{}'   # call any tool like Claude would
 | `src/main/auth-state.ts` | Baileys auth state stored in SQLite |
 | `src/main/mcp.ts` | MCP tools, permission checks, HTTP server |
 | `src/main/approvals.ts` | Approval queue |
+| `src/main/watches.ts` | Waiting for replies: permission, reference point, quiet period, expiry |
 | `src/main/transcription.ts` | Optional Whisper: verified downloads, audio conversion, transcription queue |
 | `.github/workflows/whisper-engine.yml` | Builds the `whisper-cli` engine the app downloads |
 | `src/main/index.ts` | Menu bar, window, IPC, lifecycle |
@@ -271,6 +295,7 @@ node scripts/mcp-call.mjs list_chats '{}'   # call any tool like Claude would
 - [ ] Reactions and polls as structured data
 - [ ] Optional authenticated tunnel for Claude on web and mobile
 - [ ] Optional auto-reply agent (drafts only)
+- [x] Claude waits for a reply and picks the task back up when it arrives (per-chat permission)
 
 ## Contributing
 
