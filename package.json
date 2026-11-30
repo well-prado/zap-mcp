@@ -1,7 +1,7 @@
 {
   "name": "zap-mcp",
   "productName": "Zap MCP",
-  "version": "0.2.1",
+  "version": "0.3.0",
   "description": "Menu bar / system tray app that links WhatsApp accounts and exposes the chats you choose to Claude as a local MCP server.",
   "license": "MIT",
   "repository": {
